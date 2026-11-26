@@ -1,125 +1,69 @@
-import java.io.*;
-import java.net.*;
-import java.util.ArrayList;
+import java.io.IOException;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.InetSocketAddress;
+import java.util.HashMap;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.Semaphore;
 
 public class ChatServer {
+    private final Map<String, ClientHandler> clients = new HashMap<>();
+    private final Semaphore slots = new Semaphore(32);
 
-    // Port number the server will listen on
-    private static final int PORT = 5000;
+    // Synchronization keeps two clients from registering the same username.
+    synchronized boolean register(String name, ClientHandler client) {
+        String key = name.toLowerCase(Locale.ROOT);
+        if (clients.containsKey(key)) return false;
+        client.send("OK");
+        clients.put(key, client);
+        broadcast("[Server] " + name + " joined the chat.");
+        return true;
+    }
 
-    // List that keeps track of every connected client 
-    private static ArrayList<ClientHandler> clientList = new ArrayList<ClientHandler>();
+    synchronized void broadcast(String message) {
+        for (ClientHandler client : clients.values()) {
+            client.send(message);
+        }
+    }
 
-    // Counter give each new client a unique ID
-    private static int nextUserId = 1;
+    synchronized void remove(String name, ClientHandler client) {
+        if (name != null && clients.remove(name.toLowerCase(Locale.ROOT), client)) {
+            broadcast("[Server] " + name + " left the chat.");
+        }
+    }
+
+    void start(String host, int port) throws IOException {
+        try (ServerSocket server = new ServerSocket()) {
+            server.bind(new InetSocketAddress(host, port));
+            System.out.println("Chat server listening on " + host + ":" + port);
+            while (true) {
+                Socket socket = server.accept();
+                if (!slots.tryAcquire()) {
+                    socket.close();
+                    continue;
+                }
+                // Each connection has its own thread so one user waiting for input
+                // does not stop the server from accepting other connections.
+                new Thread(() -> {
+                    try {
+                        new ClientHandler(this, socket).run();
+                    } finally {
+                        slots.release();
+                    }
+                }).start();
+            }
+        }
+    }
 
     public static void main(String[] args) {
-        ServerSocket serverSocket = null;
-
         try {
-            serverSocket = new ServerSocket(PORT);
-            System.out.println("Chat server started. Waiting for clients on port " + PORT + "...");
-
-            // The server runs all the time, accepting new client connections
-            while (true) {
-                Socket clientSocket = serverSocket.accept();
-
-                // Assign a unique ID to a new client
-                int userId = nextUserId;
-                nextUserId = nextUserId + 1;
-
-                System.out.println("New client connected. Assigned User ID: " + userId);
-
-                // Create a handler thread for this client and start it
-                ClientHandler handler = new ClientHandler(clientSocket, userId);
-                clientList.add(handler);
-                Thread thread = new Thread(handler);
-                thread.start();
-            }
-
-        } catch (IOException e) {
-            System.out.println("Server error: " + e.getMessage());
-        } finally {
-            try {
-                if (serverSocket != null) {
-                    serverSocket.close();
-                }
-            } catch (IOException e) {
-                System.out.println("Error closing server socket: " + e.getMessage());
-            }
-        }
-    }
-
-    public static synchronized void broadcast(String message, int senderId) {
-        for (int i = 0; i < clientList.size(); i++) {
-            ClientHandler client = clientList.get(i);
-            if (client.getUserId() != senderId) {
-                client.sendMessage(message);
-            }
-        }
-    }
-
-    public static synchronized void removeClient(ClientHandler client) {
-        clientList.remove(client);
-        System.out.println("User " + client.getUserId() + " disconnected. Total users: " + clientList.size());
-    }
-
-    static class ClientHandler implements Runnable {
-
-        private Socket socket;
-        private int userId;
-        private BufferedReader in;
-        private PrintWriter out;
-
-        public ClientHandler(Socket socket, int userId) {
-            this.socket = socket;
-            this.userId = userId;
-        }
-
-        public int getUserId() {
-            return userId;
-        }
-
-        public void sendMessage(String message) {
-            if (out != null) {
-                out.println(message);
-            }
-        }
-
-        public void run() {
-            try {
-                in = new BufferedReader(new InputStreamReader(socket.getInputStream()));
-                out = new PrintWriter(socket.getOutputStream(), true);
-
-                // Tell the client its assigned user ID
-                out.println("Welcome! Your user ID is " + userId);
-
-                // Let everyone  know a new user joined
-                ChatServer.broadcast("User " + userId + " has joined the chat.", userId);
-
-                String message;
-                // Keep reading messages from this client until it disconnects
-                while ((message = in.readLine()) != null) {
-
-                    if (message.equalsIgnoreCase("/quit")) {
-                        break;
-                    }
-
-                    System.out.println("User " + userId + ": " + message);
-                    ChatServer.broadcast("User " + userId + ": " + message, userId);
-                }
-
-            } catch (IOException e) {
-                System.out.println("Connection lost with User " + userId);
-            } finally {
-                ChatServer.removeClient(this);
-                ChatServer.broadcast("User " + userId + " has left the chat.", userId);
-                try {
-                    socket.close();
-                } catch (IOException e) {
-                    System.out.println("Error closing socket for User " + userId);
-                }
-            }
+            int port = args.length > 0 ? Integer.parseInt(args[0]) : 5000;
+            String host = args.length > 1 ? args[1] : "127.0.0.1";
+            if (port < 1 || port > 65535) throw new IllegalArgumentException("Invalid port");
+            new ChatServer().start(host, port);
+        } catch (IOException | IllegalArgumentException e) {
+            System.err.println("Server error: " + e.getMessage());
         }
     }
 }
